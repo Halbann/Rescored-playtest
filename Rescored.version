@@ -1,7 +1,7 @@
 {
   "NAME": "Rescored",
-  "URL": "https://raw.githubusercontent.com/Halbann/Rescored/main/GameData/Rescored/Rescored.version",
-  "DOWNLOAD": "https://github.com/Halbann/Rescored/releases",
+  "URL": "https://raw.githubusercontent.com/Halbann/Rescored-playtest/main/Rescored.version",
+  "DOWNLOAD": "https://github.com/Halbann/Rescored-playtest/releases",
   "VERSION": {
     "MAJOR": 0,
     "MINOR": 1,
