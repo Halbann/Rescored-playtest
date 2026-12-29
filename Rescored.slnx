@@ -1,0 +1,11 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <BuildType Name="Mac" />
+    <BuildType Name="Linux" />
+  </Configurations>
+  <Project Path="Rescored/Rescored.csproj" />
+  <Project Path="RescoredBootstrapper/RescoredBootstrapper.csproj" />
+  <Project Path="WwiseUnityIntegration/WwiseUnityIntegration.shproj" />
+</Solution>

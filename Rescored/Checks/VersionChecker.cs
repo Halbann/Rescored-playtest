@@ -83,6 +83,10 @@ namespace Rescored.Checks
             if (!root.ContainsKey(key))
                 return default;
 
+            // Newer version files use a string instead of an object.
+            if (root[key] is string versionString)
+                return ParseVersionString(versionString);
+
             if (!(root[key] is Dictionary<string, object> dict))
                 return default;
 
@@ -92,6 +96,21 @@ namespace Rescored.Checks
                 MINOR = dict.ContainsKey("MINOR") ? (int)(long)dict["MINOR"] : 0,
                 PATCH = dict.ContainsKey("PATCH") ? (int)(long)dict["PATCH"] : 0,
                 BUILD = dict.ContainsKey("BUILD") ? (int)(long)dict["BUILD"] : 0,
+            };
+        }
+
+        private VersionPart ParseVersionString(string versionString)
+        {
+            var parts = versionString.Split('.');
+
+            int Part(int index) => parts.Length > index && int.TryParse(parts[index], out int value) ? value : 0;
+
+            return new VersionPart
+            {
+                MAJOR = Part(0),
+                MINOR = Part(1),
+                PATCH = Part(2),
+                BUILD = Part(3),
             };
         }
 

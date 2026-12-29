@@ -728,6 +728,7 @@ namespace Rescored.DebugUI
             vlg.childForceExpandWidth = true;
             vlg.childForceExpandHeight = false;
             vlg.spacing = 4f;
+            vlg.padding = new RectOffset(4, 14, 0, 8);
 
             contentGo.AddComponent<ContentSizeFitter>().verticalFit =
                 ContentSizeFitter.FitMode.PreferredSize;

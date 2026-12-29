@@ -39,19 +39,46 @@ namespace Rescored
         
         public class SOIDefinition
         {
-            public SoiState state;
-            public bool ground;
-            public bool atmo;
-            public bool space;
-            public bool stableAtmo; // todo: hook these up
-            public bool descendingAtmo;
-            public bool ascendingAtmo;
+            public StateMusic ground;
+            public StateMusic flying;
+            public StateMusic space;
+            public bool stableFlying; // todo: hook these up
+            public bool descendingFlying;
+            public bool ascendingFlying;
+            public float descentTimeSeconds = defaultDescentTime;
+            public bool placeholder;
+            public float crossoverSpeed = float.NaN;
+
+            public bool IsEmpty => !ground.Enabled && !flying.Enabled && !space.Enabled;
+        }
+
+        public class ScoreDefinition
+        {
+            public float crossoverSpeed = defaultCrossoverSpeed;
+        }
+
+        /// <summary>
+        /// What a flight state plays: a body's score, silence, or skip the state so that the previous state's music carries on.
+        /// </summary>
+        public struct StateMusic
+        {
+            public SoiState score;
+            public bool silent;
+
+            public bool Enabled => silent || score != SoiState.None;
+
+            public static readonly StateMusic Skip = default;
+            public static readonly StateMusic Silent = new StateMusic { silent = true };
+
+            public static implicit operator StateMusic(SoiState score) => new StateMusic { score = score };
         }
 
         public Dictionary<string, SOIDefinition> bodies = new Dictionary<string, SOIDefinition>();
         public SOIDefinition airlessFallbackSOI;
         public SOIDefinition atmosphereFallbackSOI;
-        public SOIDefinition emptySOI;
+        public SOIDefinition emptySOI = new SOIDefinition();
+        public Dictionary<SoiState, ScoreDefinition> scores = new();
+        public static float defaultCrossoverSpeed = 220;
 
         // FSM
         private FSM flightStateFSM; 
@@ -83,8 +110,20 @@ namespace Rescored
         private AerodynamicsFX aeroFx;
         internal float heating;
         internal float throttle;
+        internal float normalisedSpeed;
+        internal float atmosphericProgress = float.NaN;
+        public static double airTopPressure = 0.001;
+        private static readonly Dictionary<CelestialBody, double> airTops = new();
+        internal float soiDistance;
+        public static double starSystemEccentricityCutoff = 0.5;
+        private static readonly Dictionary<CelestialBody, double> starSystemRadii = new();
+        private List<ModuleEngines> engines;
+        private bool enginesDirty = true;
 
         public static float liftoffForceThreshold = 25;
+        public static float liftoffImpulseThreshold = 200;
+        public static bool waitForCutoff = true;
+        internal float liftoffImpulse;
         private bool checkedFlightThisFrame = false;
 
         public static float earlyLandingCrashTolerance = 10;
@@ -94,9 +133,22 @@ namespace Rescored
         public static float Timer => useInGameTime ? Time.time : Time.realtimeSinceStartup;
 
         public static int sitChangeDelay = 5;
-        public static float lastGroundAtmoTransition = 0;
+        public static float lastGroundFlyingTransition = 0;
 
-        public static float groundAtmoCooldown = 10;
+        public static float groundFlyingCooldown = 10;
+
+        // Airless descent starts when the trajectory will reach sea level within this many seconds, unless the SOI sets descentTimeSeconds.
+        // These are physics seconds. Could instead be wall clock seconds, invariant of timewarp.
+        public static float defaultDescentTime = 300;
+        // Airless bodies: metres PeA must clear sea level by before returning to space. Prevents flapping around the boundary.
+        public static float airlessSafeOrbitMargin = 500;
+
+        // Airless: averaged vertical speed (m/s) needed to switch between descending and ascending progress. In between, the direction holds.
+        public static float airlessDirectionThreshold = 10;
+
+        // Airless descent/ascent progress: 0 at the surface, 1 in orbit. NaN outside the airless state.
+        internal float airlessProgress = float.NaN;
+        internal bool airlessDescending;
 
         public float lastStabTime = 0;
         public float stabCooldown = 1.5f;
@@ -126,6 +178,10 @@ namespace Rescored
             if (this != Instance)
                 return;
 
+            // After a hot reload, start Wwise again.
+            if (hotReloaded)
+                new GameObject(nameof(WwiseBootstrapper)).AddComponent<WwiseBootstrapper>();
+
             if (!WwiseBootstrapper.IsInitialized || !AkSoundEngine.IsInitialized())
             {
                 Debug.LogError("[Rescored]: Trying to start Rescored but Wwise is not initialized. Something must have gone wrong with WwiseBootstrapper.");
@@ -139,10 +195,21 @@ namespace Rescored
             DontDestroyOnLoad(gameObject);
             RegisterGeneralEvents(gameEvents);
 
-            InitSOIs();
+            // Rescored starts before the game database has loaded, except after a hot reload.
+            if (GameDatabase.Instance != null && GameDatabase.Instance.IsReady())
+                LoadSOIs();
+
+            gameEvents.Add(GameEvents.OnGameDatabaseLoaded, LoadSOIs);
             RegisterFlightEvents(gameEvents);
             InitFSM();
+
+            // After a hot reload the scene has already loaded, so start its music again.
+            if (hotReloaded)
+                OnSceneReady(HighLogic.LoadedScene);
         }
+
+        private bool hotReloaded;
+        private void OnHotReload(MonoBehaviour old) => hotReloaded = true;
 
         protected void Update()
         {
@@ -209,6 +276,7 @@ namespace Rescored
             e.Add(GameEvents.onStageActivate, _ => Delay(() => CheckFlightState(FlightGlobals.ActiveVessel), frames: 2));
 
             e.Add(GameEvents.onPartDie, part => CheckDestroyed(part));
+            e.Add(GameEvents.onVesselWasModified, v => { if (v == FlightGlobals.ActiveVessel) enginesDirty = true; });
             //e.Add(GameEvents.onOverheat, r => CheckDamaged(r.origin));
             //e.Add(GameEvents.onOverPressure, r => CheckDamaged(r.origin));
             //e.Add(GameEvents.onOverG, r => CheckDamaged(r.origin));
@@ -268,8 +336,9 @@ namespace Rescored
 
         private void OnManeuversChanged(Vessel data)
         {
+            // The burn HUD only updates startBurnIn and estimatedBurnTime for a new node on a later frame, so wait before reading them.
             if (data == FlightGlobals.ActiveVessel)
-                CheckFlightState(data);
+                Delay(() => CheckFlightState(FlightGlobals.ActiveVessel), frames: 2);
         }
 
         private void OnVesselSituationChange(GameEvents.HostedFromToAction<Vessel, Vessel.Situations> data)
@@ -286,16 +355,16 @@ namespace Rescored
             if (data.host != FlightGlobals.ActiveVessel)
                 return;
 
-            var oldSoi = context.soi.state;
+            bool wasEmpty = context.soi.IsEmpty;
             CheckFlightState(FlightGlobals.ActiveVessel);
-            var newSOi = context.soi.state;
+            bool isEmpty = context.soi.IsEmpty;
 
             // future: maybe move this somewhere else.
             // will this hit reset twice on quickload or scene change?
 
-            // todo: on None > Any, fade out stock music over X seconds while preventing flight music from starting. 
+            // todo: on None > Any, fade out stock music over X seconds while preventing flight music from starting.
             if (!PatchMusicLogic.noStock && !PatchMusicLogic.noFlight)
-                if ((oldSoi == SoiState.None && newSOi != SoiState.None) || (newSOi == SoiState.None && oldSoi != SoiState.None))
+                if (wasEmpty != isEmpty)
                     PatchMusicLogic.ResetStockMusic();
         }
 
@@ -338,39 +407,79 @@ namespace Rescored
             }, frames: 3);
         }
 
-        private void InitSOIs()
+        private void LoadScores()
         {
-            // - SOI Definitions.
-            var laythe = new SOIDefinition()
+            scores.Clear();
+
+            foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("RESCORED_SCORE"))
             {
-                state = SoiState.Laythe,
-                space = true,
-                ground = true,
-                atmo = true,
-            };
+                string name = node.GetValue("name");
+                if (!Enum.TryParse(name, true, out SoiState score) || score == SoiState.None)
+                {
+                    Debug.LogWarning($"[Rescored]: Ignoring RESCORED_SCORE '{name}', which isn't a score in Wwise.");
+                    continue;
+                }
 
-            bodies.Add("Laythe", laythe);
+                var definition = new ScoreDefinition();
+                node.TryGetValue("crossoverSpeed", ref definition.crossoverSpeed);
 
-            var sun = new SOIDefinition()
+                scores[score] = definition;
+            }
+
+            Debug.Log($"[Rescored]: Loaded {scores.Count} score definitions.");
+        }
+
+        private void LoadSOIs()
+        {
+            LoadScores();
+            bodies.Clear();
+
+            foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("RESCORED_SOI"))
             {
-                state = SoiState.DeepSpace,
-                space = true
-            };
+                string name = node.GetValue("name");
+                if (string.IsNullOrEmpty(name))
+                {
+                    Debug.LogWarning("[Rescored]: Ignoring a RESCORED_SOI without a name.");
+                    continue;
+                }
 
-            bodies.Add("Sun", sun);
+                var soi = new SOIDefinition()
+                {
+                    ground = ParseStateMusic(node, "ground"),
+                    flying = ParseStateMusic(node, "flying"),
+                    space = ParseStateMusic(node, "space"),
+                };
 
-            airlessFallbackSOI = new SOIDefinition()
-            {
-                state = SoiState.Laythe,
-                space = true
-            };
+                node.TryGetValue("descentTimeSeconds", ref soi.descentTimeSeconds);
+                node.TryGetValue("placeholder", ref soi.placeholder);
+                node.TryGetValue("crossoverSpeed", ref soi.crossoverSpeed);
 
-            atmosphereFallbackSOI = laythe;
+                bodies[name] = soi;
+            }
 
-            emptySOI = new SOIDefinition()
-            {
-                state = SoiState.None,
-            };
+            bodies.TryGetValue("Mun", out airlessFallbackSOI);
+            bodies.TryGetValue("Laythe", out atmosphereFallbackSOI);
+
+            Debug.Log($"[Rescored]: Loaded {bodies.Count} SOI definitions.");
+        }
+
+        private static StateMusic ParseStateMusic(ConfigNode node, string state)
+        {
+            string value = node.GetValue(state);
+
+            // Special cases.
+            if (string.IsNullOrEmpty(value) || value.Equals("skip", StringComparison.OrdinalIgnoreCase))
+                return StateMusic.Skip;
+
+            if (value.Equals("silent", StringComparison.OrdinalIgnoreCase))
+                return StateMusic.Silent;
+
+            // Does this SOI exist in Wwise?
+            if (Enum.TryParse(value, true, out SoiState score) && score != SoiState.None)
+                return score;
+
+            Debug.LogWarning($"[Rescored]: Unknown music '{value}' for {state} in RESCORED_SOI '{node.GetValue("name")}'. Skipping the state.");
+            return StateMusic.Skip;
         }
 
         /// <summary>
@@ -385,26 +494,47 @@ namespace Rescored
                 || (active = FlightGlobals.ActiveVessel) == null || !FlightGlobals.ready)
                 return;
 
-            // - Airspeed.
-            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_airspeed_mps", (float)FlightGlobals.ship_srfSpeed);
+            // - Airspeed and altitude.
+            float speed = (float)FlightGlobals.ship_srfSpeed;
+            //AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_airspeed_mps", speed);
 
-            // - Altitude.
-            float altitude = (float)active.altitude;
-            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_altitude_meters", altitude);
-            //AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_altitude_kms", altitude * 0.001f);
+            normalisedSpeed = NormalisedSpeed(speed, CrossoverSpeed(), SafeOrbitSpeed(active.mainBody));
+            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_speed_norm", normalisedSpeed * 100);
 
-            // - Effective Throttle. How does the current thrust compare to maximum thrust of all thrusting engines?
-            // todo: look at max "final throttle" of all engines where final thrust is > 0 (isThrusting).
-            float effectiveThrottle = 0;
-            List<DeltaVEngineInfo> engines = active.VesselDeltaV?.GetStage(active.currentStage)?.enginesActiveInStage;
-            if (engines != null && engines.Count(e => e.engine.isThrusting) > 0)
+            float asl = (float)active.altitude;
+            float agl = Mathf.Min((float)active.radarAltitude, asl);
+            //AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_altitude_meters", agl);
+            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_ASL_meters", asl);
+            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_AGL_meters", agl);
+
+            // - Atmospheric progress.
+            if (active.mainBody.atmosphere)
             {
-                float maxThrust = engines.Sum(e => e.engine.maxThrust);
-                float thrust = engines.Sum(e => e.engine.finalThrust);
-                effectiveThrottle = maxThrust == 0 ? 0 : thrust / maxThrust;
+                atmosphericProgress = AtmosphericProgress(active.mainBody, active.altitude);
+                AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_progress_norm", atmosphericProgress * 100);
+            }
+            else
+            {
+                atmosphericProgress = float.NaN;
+
+                if (float.IsNaN(airlessProgress))
+                    AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_progress_norm", active.LandedOrSplashed ? 0 : 100);
             }
 
-            AkSoundEngine.SetRTPCValue("Throttle", this.throttle = effectiveThrottle * 100);
+            // - SOI distance.
+            soiDistance = SOIDistance(active.mainBody, active.mainBody.Radius + active.altitude);
+            AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_SOI_norm", soiDistance * 100);
+
+            bool vesselChanged = lastActive != active;
+            lastActive = active;
+
+            // - Effective Throttle.
+            if (vesselChanged)
+                enginesDirty = true;
+
+            float lastThrottle = throttle;
+            AkSoundEngine.SetRTPCValue("Throttle", this.throttle = EffectiveThrottle(active) * 100);
+            bool cutoff = waitForCutoff && lastThrottle >= 1 && throttle < 1;
 
             // - Heating using aero fx scalar as a proxy.
             if (aeroFx == null)
@@ -415,7 +545,7 @@ namespace Rescored
             AkSoundEngine.SetRTPCValue("Heat", this.heating = heating * 100);
 
             // - Stable vertical speed. We want to be very confident before triggering music.
-            if (lastActive == null || lastActive != active)
+            if (vesselChanged)
             {
                 verticalSpeed.Reset();
                 srfSpeed.Reset();
@@ -427,13 +557,42 @@ namespace Rescored
 
             // - State.
 
-            if (lastActive != active) // Instant when vessel changes.
+            if (vesselChanged) // Instant when vessel changes.
                 CheckFlightState(active, true);
             else if (Timer - lastFlightStateCheckTime > flightStateCheckMinInterval) // Always perform at a certain interval.
                 CheckFlightState(active);
+            else if (cutoff) // Instant when the engines cut, which can end a wait for cutoff.
+                CheckFlightState(active);
 
             flightStateFSM.PerFrame();
-            lastActive = active;
+        }
+
+        /// <summary>
+        /// How does the current thrust compare to the maximum thrust of all thrusting engines? 0 to 1.
+        /// </summary>
+        private float EffectiveThrottle(Vessel vessel)
+        {
+            if (enginesDirty)
+            {
+                engines = vessel.FindPartModulesImplementing<ModuleEngines>();
+                enginesDirty = false;
+            }
+
+            float thrust = 0, maxThrust = 0;
+
+            for (int i = 0; i < engines.Count; i++)
+            {
+                var engine = engines[i];
+
+                // Exclude engines that aren't producing thrust.
+                if (engine == null || !engine.isThrusting)
+                    continue;
+
+                thrust += engine.finalThrust;
+                maxThrust += engine.maxThrust;
+            }
+
+            return maxThrust > 0 ? thrust / maxThrust : 0;
         }
 
         private void CheckFlightState(Vessel vessel, bool findInitial = false)
@@ -456,9 +615,6 @@ namespace Rescored
             else
                 flightStateFSM.Update();
 
-            // - Update SOI state based on SOIDefinition from context.
-            wwise.soi.Set(context.soi.state);
-
             // - Orbit Safety.
             wwise.orbitSafety.Set(context.orbit.PeA > context.minSafeAltitude ? OrbitSafety.Safe : OrbitSafety.Unsafe);
 
@@ -468,6 +624,14 @@ namespace Rescored
 
         private void SetManeuverNodeStates(Vessel vessel)
         {
+            if (vessel.patchedConicSolver == null)
+            {
+                wwise.nearNode.Set(NearNode.False);
+                wwise.hasNode.Set(HasNode.False);
+
+                return;
+            }
+
             var nodes = vessel.patchedConicSolver.maneuverNodes;
             wwise.hasNode.Set(nodes.Count > 0 ? HasNode.True : HasNode.False);
 
@@ -501,9 +665,9 @@ namespace Rescored
         private SOIDefinition EvaluateSOI(string bodyName)
         {
             if (bodies.TryGetValue(bodyName, out SOIDefinition soi))
-                return soi;
+                return soi.placeholder && !laytheMusicEverywhere ? emptySOI : soi;
             else
-                return laytheMusicEverywhere ? (context.orbit.referenceBody.atmosphere ? atmosphereFallbackSOI : airlessFallbackSOI) : emptySOI;
+                return (laytheMusicEverywhere ? (context.orbit.referenceBody.atmosphere ? atmosphereFallbackSOI : airlessFallbackSOI) : null) ?? emptySOI;
         }
 
         private void FindInitialFlightState(Vessel active)
@@ -517,18 +681,17 @@ namespace Rescored
 
             if (validStates.Count == 0)
             {
-                // laytheMusicEverywhere: Current behaviour is that it will clear only upon switching vessels.
-                // Validity is only checked when switching states, not for the current state.
+                // Current behaviour is that it will clear only upon switching vessels (that's how this code is reached).
+                // And validity is only checked when switching states, not for the current state.
                 // Therefore valid flight states are sticky (remain even when invalid) until the next state is found or we switch vessels.
-                // That's in order to achieve laythe space music for airless worlds at all times.
-                // Otherwise we'd need a system that mapped the space music for an SOI to atmo/ground state.
+                // This was to enable laythe music everywhere for airless worlds at all times, and could be reviewed now that we have the Mun fallback.
 
                 wwise.flight.Clear();
 
                 if (flightStateFSM.Current != null)
                     flightStateFSM.ChangeState(null);
 
-                lastGroundAtmoTransition = float.NegativeInfinity;
+                lastGroundFlyingTransition = float.NegativeInfinity;
 
                 return;
             }
@@ -562,6 +725,102 @@ namespace Rescored
             return Math.Max(maxTerrainHeight, body.atmosphereDepth);
         }
 
+        /// <summary>
+        /// Physics seconds until the orbit next descends to radius. 0 if already at or below it, infinity if it never gets there.
+        /// </summary>
+        private static double TimeToRadius(Orbit orbit, double radius)
+        {
+            if (orbit.PeR >= radius)
+                return double.PositiveInfinity;
+            if (orbit.radius <= radius)
+                return 0;
+
+            double UT = Planetarium.GetUniversalTime();
+            double dt = orbit.GetNextTimeOfRadius(UT, radius) - UT;
+            return dt < 0 ? double.PositiveInfinity : dt;
+        }
+
+        /// <summary>
+        /// Airless descent progress: time to impact as a fraction of the descent time, so every section plays however we came in.
+        /// </summary>
+        internal static float AirlessDescentProgress(Vessel vessel, float descentTime)
+        {
+            // Terrain under the vessel rather than sea level, otherwise a highland landing would touch down before the last section.
+            double surface = vessel.orbit.referenceBody.Radius + vessel.terrainAltitude;
+            return Mathf.Clamp01((float)(TimeToRadius(vessel.orbit, surface) / descentTime));
+        }
+
+        /// <summary>
+        /// Airless ascent progress: horizontal speed as a fraction of circular orbit speed, so it reaches 1 at orbit whatever the altitude.
+        /// </summary>
+        internal static float AirlessAscentProgress(Orbit orbit) =>
+            Mathf.Clamp01((float)Math.Sqrt(orbit.semiLatusRectum / orbit.radius));
+
+        internal static double SafeOrbitSpeed(CelestialBody body) =>
+            Math.Sqrt(body.gravParameter / (body.Radius + MinSafeAltitude(body)));
+
+        internal static double AirTop(CelestialBody body)
+        {
+            if (airTops.TryGetValue(body, out double top))
+                return top;
+
+            double low = 0, high = body.atmosphereDepth;
+            for (int i = 0; i < 50; i++)
+            {
+                double mid = (low + high) / 2;
+                if (body.GetPressure(mid) > airTopPressure)
+                    low = mid;
+                else
+                    high = mid;
+            }
+
+            return airTops[body] = high;
+        }
+
+        internal static float AtmosphericProgress(CelestialBody body, double asl) =>
+            Mathf.Max(0, (float)(asl / AirTop(body)));
+
+        internal static double SOIRadius(CelestialBody body)
+        {
+            if (!double.IsInfinity(body.sphereOfInfluence))
+                return body.sphereOfInfluence;
+
+            if (starSystemRadii.TryGetValue(body, out double radius))
+                return radius;
+
+            radius = 0;
+            foreach (CelestialBody child in body.orbitingBodies)
+            {
+                if (child.orbit.eccentricity < starSystemEccentricityCutoff)
+                    radius = Math.Max(radius, child.orbit.semiMajorAxis);
+            }
+
+            return starSystemRadii[body] = radius;
+        }
+
+        internal static float SOIDistance(CelestialBody body, double distance) =>
+            Mathf.Max(0, (float)(Math.Log(distance / body.Radius) / Math.Log(SOIRadius(body) / body.Radius)));
+
+        /// <summary>
+        /// Normalised speed: 0 to 1 up to the crossover speed, then 1 to 2 up to orbit speed.
+        /// Stays within 0 to 1 on bodies whose orbit speed doesn't exceed the crossover speed.
+        /// </summary>
+        internal static float NormalisedSpeed(float speed, float crossoverSpeed, double orbitSpeed)
+        {
+            if (speed <= crossoverSpeed || orbitSpeed <= crossoverSpeed)
+                return Mathf.Min(speed / crossoverSpeed, 1);
+
+            return 1 + (float)((speed - crossoverSpeed) / (orbitSpeed - crossoverSpeed));
+        }
+
+        internal float CrossoverSpeed()
+        {
+            if (context.soi != null && !float.IsNaN(context.soi.crossoverSpeed))
+                return context.soi.crossoverSpeed;
+
+            return scores.TryGetValue(wwise.soi.LastPosted, out ScoreDefinition score) ? score.crossoverSpeed : defaultCrossoverSpeed;
+        }
+
         private static double ForceAgainstGravity(Vector3d acceleration, Vector3d gravity, double mass)
         {
             double upwardsAcceleration = Vector3d.Dot(acceleration, Vector3d.Normalize(gravity) * -1);
@@ -582,6 +841,7 @@ namespace Rescored
             // Vessel will make a soft landing in less than margin seconds.
             float acc = (float)Vector3d.Dot(context.active.acceleration, Vector3d.Normalize(context.active.graviticAcceleration) * -1);
             float vel = (float)context.active.verticalSpeed;
+            // todo: what we mean by alt is alt minus the distance from the lowest point to the reference transform point along the ground up axis.
             float alt = context.alt;
 
             // Solve for ground impact: alt + vel*t + 0.5*acc*t^2 = 0.
@@ -650,84 +910,170 @@ namespace Rescored
         private bool AnySituation(params Vessel.Situations[] situations) =>
             Array.IndexOf(situations, context.sit) >= 0;
 
+        private void SetSOIAndState(StateMusic music, FlightState state)
+        {
+            if (music.silent)
+            {
+                wwise.flight.Set(FlightState.None);
+                return;
+            }
+
+            wwise.soi.Set(music.score);
+            wwise.flight.Set(state);
+        }
+
         private void InitFSM()
         {
             flightStateFSM = new FSM();
 
+            // Situational sub-conditions.
+            bool IsAirless() => !context.orbit.referenceBody.atmosphere;
+            bool IsLanded() => AnySituation(Vessel.Situations.LANDED, Vessel.Situations.SPLASHED, Vessel.Situations.PRELAUNCH)
+                || context.active.Landed || context.active.Splashed;
+            // Airless equivalent of flying in the atmosphere: sub-orbital and coming down soon.
+            // Uses PeA below sea level rather than the SUB_ORBITAL situation, which excludes hyperbolic orbits (e.g. a direct Mun landing with no capture burn).
+            bool IsImpactImminent() => !IsLanded()
+                && TimeToRadius(context.orbit, context.orbit.referenceBody.Radius) < context.soi.descentTimeSeconds;
+
             // --- States:
 
-            // laytheMusicEverywhere: References to context.orbit.referenceBody.atmosphere need to be removed when more music is added.
-            // They're just there to make laytheMusicEverywhere easier.
-
             // - Space.
+
+            void SpaceUpdate() => SetSOIAndState(context.soi.space, FlightState.Space);
 
             State space = new State
             {
                 name = "Space",
-                onEntry = () => wwise.flight.Set(FlightState.Space),
+                onEntry = SpaceUpdate,
+                onUpdate = SpaceUpdate,
                 // Precondition: Space enabled and (airless world or above atmosphere).
-                precondition = () => context.soi.space && (!context.orbit.referenceBody.atmosphere || context.alt > context.minSafeAltitude),
+                precondition = () => context.soi.space.Enabled && (IsAirless() || context.alt > context.minSafeAltitude),
+                // Distinction: On airless worlds, neither landed nor about to impact.
+                distinction = () => !IsAirless() || !IsLanded() && !IsImpactImminent(),
             };
             flightStateFSM.Add(space);
 
-            // - Atmo.
+            // - Flying.
 
-            void AtmoUpdate()
+            void FlyingUpdate()
             {
                 if (context.verticalSpeed < -verticalSpeedThreshold)
                     wwise.atmo.Set(AtmoState.Descent);
                 else
                     wwise.atmo.Set(AtmoState.Stable);
+
+                // Atmo state itself must be set before the transition to the atmosphere flight state to avoid a dodgy or late transition.
+                SetSOIAndState(context.soi.flying, FlightState.Atmosphere);
             }
 
-            State atmo = new State
+            State flying = new State
             {
-                name = "Atmosphere",
+                name = "Flying",
                 onEntry = () => {
-                    AtmoUpdate(); // Atmo state itself must be set before the transition to the atmosphere flight state to avoid a dodgy or late transition.
-                    wwise.flight.Set(FlightState.Atmosphere);
-                    lastGroundAtmoTransition = Timer;
+                    FlyingUpdate();
+                    lastGroundFlyingTransition = Timer;
                 },
-                onUpdate = AtmoUpdate,
-                // Precondition: Atmo enabled, atmo world, and inside the atmosphere.
-                precondition = () => context.soi.atmo && context.orbit.referenceBody.atmosphere && context.alt <= context.minSafeAltitude,
+                onUpdate = FlyingUpdate,
+                // Precondition: Flying enabled and inside the atmosphere.
+                precondition = () => context.soi.flying.Enabled && !IsAirless() && context.alt <= context.minSafeAltitude,
                 // Distinction: Flying.
                 distinction = () => AnySituation(Vessel.Situations.FLYING)
             };
-            flightStateFSM.Add(atmo);
+            flightStateFSM.Add(flying);
+
+            // - Airless.
+            // The airless equivalent of flying: descending to or ascending from the surface. Wwise sees it as the atmosphere.
+
+            // No longer sub-orbital, with a deadzone above sea level so that it doesn't flicker between space and airless.
+            bool IsAirlessOrbitSafe() => context.orbit.PeA > airlessSafeOrbitMargin;
+
+            // Progress can only go down while descending and only go up while ascending.
+            // After a flip, it holds until the opposing value passes it in the new direction.
+            void AirlessUpdate()
+            {
+                float vertical = verticalSpeed.Sample();
+                if (vertical < -airlessDirectionThreshold)
+                    airlessDescending = true;
+                else if (vertical > airlessDirectionThreshold)
+                    airlessDescending = false;
+
+                airlessProgress = airlessDescending
+                    ? Math.Min(airlessProgress, Math.Max(AirlessDescentProgress(context.active, context.soi.descentTimeSeconds), AirlessAscentProgress(context.active.orbit)))
+                    : Math.Max(airlessProgress, AirlessAscentProgress(context.active.orbit));
+
+                AkSoundEngine.SetRTPCValue("RTPC_ActiveVessel_progress_norm", airlessProgress * 100);
+                wwise.atmo.Set(airlessDescending ? AtmoState.Descent : AtmoState.Stable);
+                SetSOIAndState(context.soi.flying, FlightState.Atmosphere);
+            }
+
+            State airless = new State
+            {
+                name = "Airless",
+                onEntry = () => {
+                    // Start from the far end of the current direction and let the latch pull it in.
+                    airlessDescending = context.active.verticalSpeed < 0;
+                    airlessProgress = airlessDescending ? 1 : 0;
+                    AirlessUpdate(); // As in flying, set before the flight state.
+                    lastGroundFlyingTransition = Timer;
+                },
+                onExit = () => airlessProgress = float.NaN,
+                onUpdate = AirlessUpdate,
+                // Precondition: Flying enabled on an airless world.
+                precondition = () => context.soi.flying.Enabled && IsAirless(),
+                // Distinction: About to impact.
+                distinction = IsImpactImminent
+            };
+            flightStateFSM.Add(airless);
 
             // - Ground.
 
-            void GroundUpdate() =>
-                wwise.flight.Set(context.sit == Vessel.Situations.PRELAUNCH ? FlightState.None : FlightState.Ground);
+            bool awaitingLaunch = false;
+
+            void GroundUpdate()
+            {
+                // Silent on the launch site until we actually take off. KSP switches PRELAUNCH to LANDED as soon as a plane taxis above 2.5 m/s,
+                // which would otherwise start ground music while still on the runway.
+                if (context.sit == Vessel.Situations.PRELAUNCH)
+                    awaitingLaunch = true;
+
+                SetSOIAndState(context.soi.ground, awaitingLaunch ? FlightState.None : FlightState.Ground);
+            }
 
             State ground = new State
             {
                 name = "Ground",
                 onEntry = () => {
-                    lastGroundAtmoTransition = Timer;
+                    lastGroundFlyingTransition = Timer;
+                    awaitingLaunch = false;
+                    liftoffImpulse = 0;
                     GroundUpdate();
                 },
+                onExit = () => awaitingLaunch = false,
                 onUpdate = GroundUpdate,
                 perFrame = () =>
                 {
                     if (context.active == null)
                         return;
 
-                    // Check near constantly when flying because we want to transition to atmo as soon as possible.
+                    var v = context.active;
+                    float grossForce = (float)ForceAgainstGravity(v.acceleration - v.graviticAcceleration, v.graviticAcceleration, v.totalMass);
+                    bool lifting = !v.Landed && !v.Splashed && v.verticalSpeed > 0 && grossForce > 0;
+                    liftoffImpulse = lifting ? liftoffImpulse + grossForce * Time.deltaTime : 0;
+
+                    // Check near constantly when flying because we want to transition to flying as soon as possible.
+                    // Airless worlds are never flying, only sub-orbital.
                     // future: this will check continuously for a slow air vehicle like a balloon.
-                    if (context.active.situation == Vessel.Situations.FLYING && Timer - lastFlightStateCheckTime < 0.2f)
+                    var sit = context.active.situation;
+                    if ((sit == Vessel.Situations.FLYING || sit == Vessel.Situations.SUB_ORBITAL) && Timer - lastFlightStateCheckTime > 0.2f)
                     {
                         //Debug.Log("[Rescored]: Checking flight state from Ground perFrame");
                         CheckFlightState(FlightGlobals.ActiveVessel);
                     }
                 },
-                // Precondition: Atmo enabled, atmo world, and inside the atmosphere.
-                precondition = () => context.soi.ground && context.orbit.referenceBody.atmosphere && context.alt <= context.minSafeAltitude,
+                // Precondition: Ground enabled and below the atmosphere or highest terrain.
+                precondition = () => context.soi.ground.Enabled && context.alt <= context.minSafeAltitude,
                 // Distinction: Landed/splashed.
-                distinction = () => AnySituation(Vessel.Situations.LANDED, Vessel.Situations.SPLASHED, Vessel.Situations.PRELAUNCH)
-                    || context.active.Landed || context.active.Splashed
-                    // todo: what we mean by alt is alt minus the distance from the lowest point to the reference transform point along the ground up axis.
+                distinction = IsLanded
             };
 
             flightStateFSM.Add(ground);
@@ -739,18 +1085,29 @@ namespace Rescored
             var spaceStable = new Transition
             {
                 targetState = space,
-                condition = () => context.orbit.PeA > context.minSafeAltitude || context.sit == Vessel.Situations.ESCAPING
+                // Condition: safe orbit or escaping, and the engines have cut.
+                condition = () => (context.orbit.PeA > context.minSafeAltitude || context.sit == Vessel.Situations.ESCAPING) && WaitForCutoff()
             };
 
-            atmo.transitions.Add(spaceStable);
+            flying.transitions.Add(spaceStable);
             ground.transitions.Add(spaceStable);
 
+            // - Airless to Space.
+            airless.transitions.Add(new Transition
+            {
+                targetState = space,
+                // Condition: safe orbit or escaping outbound, and the engines have cut.
+                // Only outbound because KSP labels every hyperbolic orbit as escaping, even a direct Mun landing with no capture burn.
+                condition = () => (IsAirlessOrbitSafe() || context.sit == Vessel.Situations.ESCAPING && IsAscending()) && WaitForCutoff()
+            });
+
             // Sub-conditions.
-            bool GroundAtmoCooldown() => Timer - lastGroundAtmoTransition >= groundAtmoCooldown;
+            bool WaitForCutoff() => !waitForCutoff || throttle < 1; // 1%. throttle is 0-100.
+            bool GroundFlyingCooldown() => Timer - lastGroundFlyingTransition >= groundFlyingCooldown;
             bool IsAscending() => Math.Sign(context.active.verticalSpeed) > 0;
             bool IsDescending() => Math.Sign(context.active.verticalSpeed) < 0;
-            bool IsClearlyInFlight() => context.alt > 20 && context.srfSpeed > 20;
-            bool IsLiftoff() => IsAscending() && context.forceAgainstGravity >= liftoffForceThreshold;
+            bool IsClearlyInFlight() => context.alt > 20 && context.srfSpeed > 20; // todo: ditto EarlyLanding regarding the distance between the bottom of the rocket and the ground.
+            bool IsLiftoff() => liftoffImpulse >= liftoffImpulseThreshold;
             bool IsSoftLanding() => IsDescending() && EarlyLanding(earlyLandingCrashTolerance, earlyLandingLeadTime);
             bool IsSettled() => ground.distinction() && context.forceAgainstGravity < liftoffForceThreshold && context.srfSpeed < 5;
 
@@ -759,26 +1116,36 @@ namespace Rescored
             {
                 targetState = ground,
                 // Condition: landed/splashed without upwards force or just about to make a soft landing.
-                condition = () => GroundAtmoCooldown() && (IsSettled() || IsSoftLanding())
+                condition = () => GroundFlyingCooldown() && (IsSettled() || IsSoftLanding())
             };
 
-            atmo.transitions.Add(groundStable);
+            flying.transitions.Add(groundStable);
+            airless.transitions.Add(groundStable);
             space.transitions.Add(groundStable);
 
-            // - Ground to Atmo.
+            // - Ground to Flying or Airless. Their preconditions pick which.
             // We want to be absolutely sure we're ascending and this isn't a kerbal jumping or something.
-            ground.transitions.Add(new Transition
+            Transition Liftoff(State target) => new Transition
             {
                 // Condition: unambiguous flight or moving up with significant force against gravity (slow rocket liftoff).
-                condition = () => GroundAtmoCooldown() && (IsClearlyInFlight() && atmo.distinction() || IsLiftoff()),
-                targetState = atmo
-            });
+                condition = () => GroundFlyingCooldown() && (IsClearlyInFlight() && target.distinction() || IsLiftoff()),
+                targetState = target
+            };
 
-            // - Space to Atmo.
+            ground.transitions.Add(Liftoff(flying));
+            ground.transitions.Add(Liftoff(airless));
+
+            // - Space to Flying or Airless.
             space.transitions.Add(new Transition
             {
-                condition = atmo.distinction,
-                targetState = atmo
+                condition = flying.distinction,
+                targetState = flying
+            });
+
+            space.transitions.Add(new Transition
+            {
+                condition = airless.distinction,
+                targetState = airless
             });
         }
 

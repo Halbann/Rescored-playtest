@@ -30,7 +30,7 @@ namespace Rescored
 
             // Use Window Toggle.
 
-            AddToggle(modifiedList, "Laythe as Placeholder:",  () => Rescored.laytheMusicEverywhere.Pending, b =>
+            AddToggle(modifiedList, "Allow Placeholder Music:",  () => Rescored.laytheMusicEverywhere.Pending, b =>
             {
                 Rescored.laytheMusicEverywhere.Pending = b;
                 if (b) PatchMusicLogic.noFlight.Pending = true;

@@ -12,8 +12,9 @@
     public enum SoiState
     {
         None,
+        DeepSpace,
         Laythe,
-        DeepSpace
+        Mun,
     }
 
     public enum FlightState

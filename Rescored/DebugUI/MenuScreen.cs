@@ -15,7 +15,9 @@ namespace Rescored.DebugUI
     {
         void Start()
         {
-            UnityEngine.Debug.Log("eiufhiuebfoiehfpoe");
+            // After a hot reload KSP starts this again for the new assembly, but the screens are still registered.
+            if (DebugScreenSpawner.Instance?.debugScreens?.screens?.Exists(s => s.name == "Rescored") == true)
+                return;
 
             if (!UIManager.Initialize())
             {

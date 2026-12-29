@@ -61,4 +61,5 @@ Archive/
 
 AssemblyVersion.cs
 
-GameData/Rescored/PluginData/
+GameData/Rescored/PluginData/settings.cfg
+GameData/Rescored/PluginData/SoundBanks/

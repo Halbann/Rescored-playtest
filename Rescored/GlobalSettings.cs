@@ -113,6 +113,13 @@ namespace Rescored
             ApplyAll(lazy: false);
         }
 
+        // Hot reload: the new assembly's settings start at their defaults, so load them again.
+        private static void OnHotLoad()
+        {
+            Load();
+            ApplyAll(lazy: false);
+        }
+
         private static void Reflect()
         {
             locatedFields = true;

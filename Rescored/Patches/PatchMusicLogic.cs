@@ -30,7 +30,7 @@ namespace Rescored
         {
             // Proceed with stock music if stock music is on, stock flight music is on, and there is no rescored music for the current SOI.
             // future: This is probably not a smooth transition. Consider a fadeout if audio1 is playing a clip from the space playlist.
-            if (!noStock && !noFlight && Rescored.Instance.context.soi.state == SoiState.None)
+            if (!noStock && !noFlight && Rescored.Instance.context.soi.IsEmpty)
                 return true;
 
             // Stop existing music as normal.

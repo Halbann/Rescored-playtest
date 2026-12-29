@@ -1,10 +1,11 @@
 ﻿using System.IO;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace Rescored
 {
     // Loads AkSoundEngine in the absence of any pre-existing Wwise assets in the Unity project.
-    // Expects init.bnk in GameData/Rescored/SoundBanks/Windows.
+    // Expects init.bnk in GameData/Rescored/PluginData/SoundBanks.
 
     // todo: investigate loading banks/init from multiple Wwise projects.
 
@@ -23,23 +24,36 @@ namespace Rescored
         private GameObject initialiserGameObject;
         private GameObject listenerGameObject;
 
+        private static WwiseBootstrapper instance;
+
+        // Hot reload: shut Wwise down as on quitting, before HotReloadKSP swaps in components that would start it again too early.
+        // The new Rescored starts it again.
+        private static void OnHotUnload()
+        {
+            AkSoundEngineController.Instance.Terminate();
+            DestroyImmediate(instance.listenerGameObject);
+            DestroyImmediate(instance.gameObject);
+        }
+
         protected void Awake()
         {
+            instance = this;
             DontDestroyOnLoad(gameObject);
 
-            string gameDataPath = Path.Combine(KSPUtil.ApplicationRootPath, "GameData", Meta.name);
-            soundbankPath = Path.Combine(gameDataPath, "SoundBanks");
+            string pluginDataPath = Path.Combine(KSPUtil.ApplicationRootPath, "GameData", Meta.name, "PluginData");
+            soundbankPath = Path.Combine(pluginDataPath, "SoundBanks");
 
             switch (Application.platform)
             {
                 case RuntimePlatform.WindowsPlayer:
-                    pluginPath = Path.Combine(gameDataPath, "x64");
+                    pluginPath = Path.Combine(pluginDataPath, "Native", "x64");
                     break;
                 case RuntimePlatform.OSXPlayer:
-                    pluginPath = Path.Combine(gameDataPath, "MacOS64");
+                    pluginPath = Path.Combine(pluginDataPath, "Native", "MacOS64");
+                    RemoveQuarantine(Path.Combine(pluginPath, "AkSoundEngine.dylib"));
                     break;
                 case RuntimePlatform.LinuxPlayer:
-                    pluginPath = Path.Combine(gameDataPath, "Linux64");
+                    pluginPath = Path.Combine(pluginDataPath, "Native", "Linux64");
                     break;
                 default:
                     Debug.LogError($"[Rescored]: Unsupported platform ({Application.platform}). Please report this issue.");
@@ -81,7 +95,26 @@ namespace Rescored
             //}
         }
 
-        // Do I need to create settings for each platform? 
+        [DllImport("/usr/lib/libSystem.B.dylib", SetLastError = true)]
+        private static extern int removexattr(string path, string name, int options);
+
+        // Gatekeeper refuses to load a library with the quarantine flag unless it is notarised.
+        // Browsers flag downloaded zips, and Archive Utility copies the flag onto everything it extracts.
+        // Must run before the first call into AkSoundEngine.
+        private static void RemoveQuarantine(string path)
+        {
+            if (removexattr(path, "com.apple.quarantine", 0) == 0)
+            {
+                Debug.Log($"[Rescored]: Removed quarantine from {path}.");
+                return;
+            }
+
+            int errno = Marshal.GetLastWin32Error();
+            if (errno != 93) // ENOATTR: not quarantined
+                Debug.LogError($"[Rescored]: Failed to remove quarantine from {path} (errno {errno}). macOS may refuse to load it.");
+        }
+
+        // Do I need to create settings for each platform?
         private AkWwiseInitializationSettings CreateSettings()
         {
             // Create a new instance of AkWwiseInitializationSettings.
@@ -146,12 +179,8 @@ namespace Rescored
                 listenerGameObject = null;
             }
 
-            if (IsInitialized)
-            {
-                AkSoundEngine.Term();
-                IsInitialized = false;
-                Debug.Log("[Rescored]: Wwise terminated.");
-            }
+            // Don't actually terminate AkSoundEngine because it is handled internally on game quit, and by us on hot reload.
+            IsInitialized = false;
         }
     }
 }
